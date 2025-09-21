@@ -1,0 +1,50 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Nonce {
+  id         String   @id @default(cuid())
+  nonce      String   @unique
+  createdAt  DateTime @default(now())
+  used       Boolean  @default(false)
+  expiresAt  DateTime
+}
+
+model Registration {
+  id                   String   @id @default(cuid())
+  name                 String
+  email                String
+  investorType         String
+  dob                  String? 
+  idDocumentUrl        String?
+  sourceOfFunds        String?
+  companyName          String?
+  registrationDocsUrl  String?
+  signatoryIdUrl       String?
+  ownershipUrl         String?
+
+  walletAddress        String
+  signature            String
+  domainJson           Json
+  typesJson            Json
+  valueJson            Json
+
+  verified             Boolean  @default(false)
+  status               String   @default("pending") // pending | approved | rejected
+  txHash               String?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+}
+
+model AdminUser {
+  id        String  @id @default(cuid())
+  email     String  @unique
+  name      String?
+  role      String  @default("admin")
+  createdAt DateTime @default(now())
+}

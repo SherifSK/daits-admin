@@ -1,0 +1,362 @@
+*** Begin Patch
+*** Add File: prisma/schema.prisma
++generator client {
++  provider = "prisma-client-js"
++}
++
++datasource db {
++  provider = "postgresql"
++  url      = env("DATABASE_URL")
++}
++
++model Nonce {
++  id         String   @id @default(cuid())
++  nonce      String   @unique
++  createdAt  DateTime @default(now())
++  used       Boolean  @default(false)
++  expiresAt  DateTime
++}
++
++model Registration {
++  id                   String   @id @default(cuid())
++  name                 String
++  email                String
++  investorType         String
++  dob                  String? 
++  idDocumentUrl        String?
++  sourceOfFunds        String?
++  companyName          String?
++  registrationDocsUrl  String?
++  signatoryIdUrl       String?
++  ownershipUrl         String?
++
++  walletAddress        String
++  signature            String
++  domainJson           Json
++  typesJson            Json
++  valueJson            Json
++
++  verified             Boolean  @default(false)
++  status               String   @default("pending") // pending | approved | rejected
++  txHash               String?
++  createdAt            DateTime @default(now())
++  updatedAt            DateTime @updatedAt
++}
++
++model AdminUser {
++  id        String  @id @default(cuid())
++  email     String  @unique
++  name      String?
++  role      String  @default("admin")
++  createdAt DateTime @default(now())
++}
++
+*** End Patch
+*** Begin Patch
+*** Add File: src/lib/db.ts
++import { PrismaClient } from "@prisma/client";
++
++declare global {
++  // eslint-disable-next-line no-var
++  var __prisma?: PrismaClient;
++}
++
++const prisma = global.__prisma || new PrismaClient();
++if (process.env.NODE_ENV !== "production") global.__prisma = prisma;
++
++export default prisma;
++
+*** End Patch
+*** Begin Patch
+*** Add File: src/lib/eip712.ts
++import { ethers } from "ethers";
++
++/**
++ * Verify EIP-712 typed data signature.
++ * Returns the recovered address.
++ */
++export function verifyEIP712(domain: any, types: any, value: any, signature: string): string {
++  // ethers.verifyTypedData (v6) returns the recovered address
++  const recovered = ethers.verifyTypedData(domain, types, value, signature);
++  return recovered;
++}
++
+*** End Patch
+*** Begin Patch
+*** Add File: src/lib/s3.ts
++import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
++import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
++import dotenv from "dotenv";
++dotenv.config();
++
++const REGION = process.env.AWS_REGION!;
++const BUCKET = process.env.S3_BUCKET!;
++
++const s3 = new S3Client({ region: REGION });
++
++export async function createPresignedUploadKey(key: string, contentType: string, expiresSeconds = 900) {
++  const cmd = new PutObjectCommand({
++    Bucket: BUCKET,
++    Key: key,
++    ContentType: contentType,
++    ACL: "private",
++  });
++  const url = await getSignedUrl(s3, cmd, { expiresIn: expiresSeconds });
++  return { url, key };
++}
++
+*** End Patch
+*** Begin Patch
+*** Add File: src/lib/safe.ts
++import { ethers } from "ethers";
++import SafeServiceClient from "@safe-global/safe-service-client";
++import { EthersAdapter } from "@safe-global/safe-ethers-adapters";
++import dotenv from "dotenv";
++dotenv.config();
++
++const RPC = process.env.ETH_RPC_URL!;
++const RELAYER_PRIVATE_KEY = process.env.RELAYER_PRIVATE_KEY!;
++const SAFE_ADDRESS = process.env.SAFE_SAFE_ADDRESS!;
++const SAFE_SERVICE_URL = process.env.SAFE_SERVICE_URL!;
++
++const provider = new ethers.JsonRpcProvider(RPC);
++const relayerWallet = new ethers.Wallet(RELAYER_PRIVATE_KEY, provider);
++
++const ethAdapter = new EthersAdapter({
++  ethers,
++  signerOrProvider: relayerWallet,
++});
++
++const safeService = new SafeServiceClient({ txServiceUrl: SAFE_SERVICE_URL, ethAdapter });
++
++/**
++ * Propose a Safe transaction to the Safe service.
++ * `to` = target contract, `data` = calldata encoded for target.
++ */
++export async function proposeSafeTransaction(to: string, data: string, meta: { title?: string; description?: string } = {}) {
++  // Build a Safe transaction object (adapter helper)
++  const safeTransactionData = {
++    to,
++    value: "0",
++    data,
++  };
++
++  // Create SafeTransaction (adapter helper)
++  // Note: method names in safe SDKs have changed across versions — adapt if needed.
++  // ethAdapter.createSafeTransaction returns a Safe transaction object you can use with SafeServiceClient.
++  const safeTx = await (ethAdapter as any).createSafeTransaction(safeTransactionData);
++
++  // Request tx hash from service
++  const safeTxHash = await safeService.getTransactionHash(safeTx);
++
++  // Sign the tx hash with relayer wallet (proposer)
++  const signature = await (ethAdapter as any).signTransactionHash(safeTxHash);
++
++  // Propose the transaction to the Safe Transaction Service
++  await safeService.proposeTransaction({
++    safeAddress: SAFE_ADDRESS,
++    safeTransaction: safeTx,
++    safeTxHash,
++    senderAddress: relayerWallet.address,
++    senderSignature: signature.data,
++    origin: "daits-backend",
++    transactionMetadata: { title: meta.title || "propose tx", description: meta.description || "" },
++  });
++
++  return { safeTxHash };
++}
++
+*** End Patch
+*** Begin Patch
+*** Add File: app/api/nonce/route.ts
++import { NextResponse } from "next/server";
++import prisma from "@/lib/db";
++
++function cryptoRandomHex(bytes = 32) {
++  return [...Array(bytes)]
++    .map(() => Math.floor(Math.random() * 256).toString(16).padStart(2, "0"))
++    .join("");
++}
++
++export async function GET() {
++  const raw = cryptoRandomHex(32);
++  const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
++  const record = await prisma.nonce.create({
++    data: {
++      nonce: raw,
++      expiresAt,
++    },
++  });
++  return NextResponse.json({ nonce: raw, expiresAt: record.expiresAt });
++}
++
+*** End Patch
+*** Begin Patch
+*** Add File: app/api/presign/route.ts
++import { NextResponse } from "next/server";
++import { createPresignedUploadKey } from "@/lib/s3";
++
++export async function POST(request: Request) {
++  try {
++    const body = await request.json();
++    const { filename, contentType } = body;
++    if (!filename || !contentType) return NextResponse.json({ error: "filename & contentType required" }, { status: 400 });
++    const key = `kyc/${Date.now()}_${filename}`;
++    const { url, key: objectKey } = await createPresignedUploadKey(key, contentType);
++    return NextResponse.json({ uploadUrl: url, objectKey });
++  } catch (err) {
++    console.error("presign error", err);
++    return NextResponse.json({ error: "presign failed" }, { status: 500 });
++  }
++}
++
+*** End Patch
+*** Begin Patch
+*** Add File: app/api/register/route.ts
++import { NextResponse } from "next/server";
++import prisma from "@/lib/db";
++import { verifyEIP712 } from "@/lib/eip712";
++import { z } from "zod";
++
++const payloadSchema = z.object({
++  name: z.string(),
++  email: z.string().email(),
++  investorType: z.string(),
++  dob: z.string().optional(),
++  idDocumentUrl: z.string().optional(),
++  sourceOfFunds: z.string().optional(),
++  companyName: z.string().optional(),
++  registrationDocsUrl: z.string().optional(),
++  signatoryIdUrl: z.string().optional(),
++  ownershipUrl: z.string().optional(),
++  walletAddress: z.string(),
++  signature: z.string(),
++  domain: z.any(),
++  types: z.any(),
++  value: z.any(),
++});
++
++export async function POST(request: Request) {
++  try {
++    const body = await request.json();
++    const parsed = payloadSchema.safeParse(body);
++    if (!parsed.success) return NextResponse.json({ error: parsed.error.format() }, { status: 400 });
++    const payload = parsed.data;
++
++    const nonce = payload.value?.nonce;
++    if (!nonce) return NextResponse.json({ error: "Missing nonce in signed value" }, { status: 400 });
++
++    // validate nonce record
++    const dbNonce = await prisma.nonce.findUnique({ where: { nonce } });
++    if (!dbNonce) return NextResponse.json({ error: "Invalid nonce" }, { status: 400 });
++    if (dbNonce.used) return NextResponse.json({ error: "Nonce already used" }, { status: 400 });
++    if (new Date() > dbNonce.expiresAt) return NextResponse.json({ error: "Nonce expired" }, { status: 400 });
++
++    // timestamp check (optional)
++    const ts = payload.value?.timestamp;
++    if (typeof ts === "number") {
++      const now = Math.floor(Date.now() / 1000);
++      if (Math.abs(now - ts) > 600) return NextResponse.json({ error: "Signature timestamp outside allowed window" }, { status: 400 });
++    }
++
++    // verify signature
++    const recovered = verifyEIP712(payload.domain, payload.types, payload.value, payload.signature);
++    if (recovered.toLowerCase() !== payload.walletAddress.toLowerCase()) {
++      return NextResponse.json({ error: "Signature does not match wallet address" }, { status: 400 });
++    }
++
++    // mark nonce used
++    await prisma.nonce.update({ where: { id: dbNonce.id }, data: { used: true } });
++
++    // save registration
++    const rec = await prisma.registration.create({
++      data: {
++        name: payload.name,
++        email: payload.email,
++        investorType: payload.investorType,
++        dob: payload.dob ?? null,
++        idDocumentUrl: payload.idDocumentUrl ?? null,
++        sourceOfFunds: payload.sourceOfFunds ?? null,
++        companyName: payload.companyName ?? null,
++        registrationDocsUrl: payload.registrationDocsUrl ?? null,
++        signatoryIdUrl: payload.signatoryIdUrl ?? null,
++        ownershipUrl: payload.ownershipUrl ?? null,
++        walletAddress: payload.walletAddress,
++        signature: payload.signature,
++        domainJson: payload.domain,
++        typesJson: payload.types,
++        valueJson: payload.value,
++        verified: true,
++        status: "pending",
++      },
++    });
++
++    return NextResponse.json({ success: true, registrationId: rec.id });
++  } catch (err) {
++    console.error("register error", err);
++    return NextResponse.json({ error: "Internal server error" }, { status: 500 });
++  }
++}
++
+*** End Patch
+*** Begin Patch
+*** Add File: app/api/admin/approve/route.ts
++import { NextResponse } from "next/server";
++import prisma from "@/lib/db";
++import { proposeSafeTransaction } from "@/lib/safe";
++import { ethers } from "ethers";
++
++export async function POST(request: Request) {
++  try {
++    const body = await request.json();
++    const { registrationId } = body;
++    if (!registrationId) return NextResponse.json({ error: "registrationId required" }, { status: 400 });
++
++    const reg = await prisma.registration.findUnique({ where: { id: registrationId } });
++    if (!reg) return NextResponse.json({ error: "Not found" }, { status: 404 });
++    if (!reg.verified) return NextResponse.json({ error: "Registration not verified" }, { status: 400 });
++
++    const whitelistAddr = process.env.WHITELIST_CONTRACT_ADDRESS!;
++    const iface = new ethers.Interface([
++      "function addToWhitelist(address _addr)"
++    ]);
++    const data = iface.encodeFunctionData("addToWhitelist", [reg.walletAddress]);
++
++    const result = await proposeSafeTransaction(whitelistAddr, data, { title: "Whitelist address", description: `Approve registration ${registrationId}` });
++
++    await prisma.registration.update({
++      where: { id: registrationId },
++      data: { txHash: result.safeTxHash, status: "approved" },
++    });
++
++    return NextResponse.json({ success: true, safeTxHash: result.safeTxHash });
++  } catch (err) {
++    console.error("approve error", err);
++    return NextResponse.json({ error: "approve failed" }, { status: 500 });
++  }
++}
++
+*** End Patch
+*** Begin Patch
+*** Add File: .env.example
++# Postgres
++DATABASE_URL="postgresql://USER:PASSWORD@localhost:5432/daits"
++
++# NextAuth
++NEXTAUTH_URL="http://localhost:3000"
++NEXTAUTH_SECRET="change_this_to_a_secure_random_value"
++
++# AWS S3 (for KYC uploads)
++AWS_REGION="eu-west-1"
++S3_BUCKET="your-s3-bucket-name"
++AWS_ACCESS_KEY_ID="AKIA..."
++AWS_SECRET_ACCESS_KEY="..."
++
++# Ethers / Safe
++ETH_RPC_URL="https://arb1.arbitrum.io/rpc"
++RELAYER_PRIVATE_KEY="0xyour_relayer_private_key (use a secure relayer strategy)"
++SAFE_SAFE_ADDRESS="0xYourGnosisSafeAddress"
++SAFE_SERVICE_URL="https://safe-transaction-mainnet.safe.global"
++WHITELIST_CONTRACT_ADDRESS="0xYourWhitelistContractAddress"
++
+*** End Patch
